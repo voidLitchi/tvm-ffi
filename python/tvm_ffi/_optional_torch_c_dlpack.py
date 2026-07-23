@@ -43,6 +43,9 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
+IS_WINDOWS = sys.platform == "win32"
+IS_DARWIN = sys.platform == "darwin"
+
 
 def _create_dlpack_exchange_api_capsule(ptr_as_int: int) -> Any:
     """Create a PyCapsule wrapping the DLPack exchange API pointer.
@@ -89,13 +92,28 @@ def _check_and_update_dlpack_c_exchange_api(tensor_cls: object) -> bool:
     return False
 
 
+def _should_use_existing_torch_dlpack_api(torch_module: Any) -> bool:
+    """Return whether Torch's existing DLPack API can be used without an addon."""
+    prefer_rocm_override = bool(
+        torch_module.cuda.is_available() and torch_module.version.hip is not None
+    )
+    prefer_ascend_override = bool(
+        not IS_WINDOWS
+        and not IS_DARWIN
+        and hasattr(torch_module, "npu")
+        and torch_module.npu.is_available()
+    )
+    return _check_and_update_dlpack_c_exchange_api(torch_module.Tensor) and not (
+        prefer_rocm_override or prefer_ascend_override
+    )
+
+
 def load_torch_c_dlpack_extension() -> Any:  # noqa: PLR0912, PLR0915
     try:
         import torch  # noqa: PLC0415
         import torch.version  # noqa: PLC0415
 
-        prefer_rocm_override = bool(torch.cuda.is_available() and torch.version.hip is not None)
-        if _check_and_update_dlpack_c_exchange_api(torch.Tensor) and not prefer_rocm_override:
+        if _should_use_existing_torch_dlpack_api(torch):
             # skip loading the extension if the __dlpack_c_exchange_api__
             # attribute is already set so we don't have to do it in
             # newer version of PyTorch
@@ -107,7 +125,7 @@ def load_torch_c_dlpack_extension() -> Any:  # noqa: PLR0912, PLR0915
     try:
         import torch_c_dlpack_ext  # noqa: PLC0415, F401
 
-        if _check_and_update_dlpack_c_exchange_api(torch.Tensor) and not prefer_rocm_override:
+        if _should_use_existing_torch_dlpack_api(torch):
             return None
     except ImportError:
         pass
@@ -122,8 +140,7 @@ def load_torch_c_dlpack_extension() -> Any:  # noqa: PLR0912, PLR0915
         cache_dir = Path(os.environ.get("TVM_FFI_CACHE_DIR", "~/.cache/tvm-ffi")).expanduser()
         addon_output_dir = cache_dir
         major, minor = torch.__version__.split(".")[:2]
-        # First use "torch.cuda.is_available()" to check whether GPU environment
-        # is available. Then determine the GPU type.
+        # First check whether a CUDA/ROCm environment is available, then check Ascend.
         if torch.cuda.is_available():
             if torch.version.cuda is not None:
                 device = "cuda"
@@ -131,6 +148,13 @@ def load_torch_c_dlpack_extension() -> Any:  # noqa: PLR0912, PLR0915
                 device = "rocm"
             else:
                 raise ValueError("Cannot determine whether to build with CUDA or ROCm.")
+        elif (
+            not IS_WINDOWS
+            and not IS_DARWIN
+            and hasattr(torch, "npu")
+            and torch.npu.is_available()
+        ):
+            device = "ascend"
         else:
             device = "cpu"
         suffix = ".dll" if sys.platform.startswith("win") else ".so"
@@ -153,6 +177,8 @@ def load_torch_c_dlpack_extension() -> Any:  # noqa: PLR0912, PLR0915
                 args.append("--build-with-cuda")
             elif device == "rocm":
                 args.append("--build-with-rocm")
+            elif device == "ascend":
+                args.append("--build-with-ascend")
 
             # use capture_output to reduce noise when building the torch c dlpack addon
             result = subprocess.run(args, check=False, capture_output=True)
